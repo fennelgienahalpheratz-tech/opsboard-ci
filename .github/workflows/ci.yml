@@ -118,7 +118,7 @@ jobs:
 
       # ---------------- Security scan ----------------
       - name: Trivy scan backend image
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.28.0
         with:
           image-ref: opsboard-backend:scan
           severity: CRITICAL
@@ -126,7 +126,7 @@ jobs:
           exit-code: "1"
 
       - name: Trivy scan frontend image
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.28.0
         with:
           image-ref: opsboard-frontend:scan
           severity: CRITICAL
