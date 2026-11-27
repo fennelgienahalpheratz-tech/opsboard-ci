@@ -1,0 +1,134 @@
+# OpsBoard CI: one job that checks everything on every push and pull request.
+#
+# Order: backend lint + tests -> frontend build -> container images
+# (amd64 + arm64, so they also run on Apple silicon) -> Terraform check
+# -> Trivy image scan. Everything runs in a single job, one step after
+# the other, and nothing is cached between runs.
+
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  ci:
+    name: build-test-scan
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: opsboard
+          POSTGRES_PASSWORD: opsboard
+          POSTGRES_DB: opsboard
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U opsboard"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: opsboard
+      POSTGRES_PASSWORD: opsboard
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      # ---------------- Backend ----------------
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: |
+          pip install -r requirements.txt
+          pip install -r requirements-dev.txt
+
+      - name: Lint backend (ruff)
+        working-directory: backend
+        run: ruff check .
+
+      - name: Run backend tests
+        working-directory: backend
+        run: pytest -v
+
+      # ---------------- Frontend ----------------
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm install
+
+      - name: Build frontend
+        working-directory: frontend
+        run: npm run build
+
+      # ---------------- Container images ----------------
+      - name: Set up QEMU (for arm64 builds)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build backend image (amd64 + arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          platforms: linux/amd64,linux/arm64
+          push: false
+          tags: opsboard-backend:ci
+
+      - name: Build frontend image (amd64 + arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: frontend
+          platforms: linux/amd64,linux/arm64
+          push: false
+          tags: opsboard-frontend:ci
+
+      - name: Build backend image for scanning
+        run: docker build -t opsboard-backend:scan backend
+
+      - name: Build frontend image for scanning
+        run: docker build -t opsboard-frontend:scan frontend
+
+      # ---------------- Terraform ----------------
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Terraform init and validate
+        working-directory: terraform
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+
+      # ---------------- Security scan ----------------
+      - name: Trivy scan backend image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: opsboard-backend:scan
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Trivy scan frontend image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: opsboard-frontend:scan
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"

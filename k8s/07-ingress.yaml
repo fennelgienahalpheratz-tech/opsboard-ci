@@ -1,0 +1,35 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: opsboard-ingress
+  namespace: opsboard
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    # Path rewrite so /api/sales/... on the ingress maps to /sales/...
+    # on the backend Service — keeps the public path namespaced under
+    # /api without the backend code needing to know about that prefix.
+    nginx.ingress.kubernetes.io/rewrite-target: /$2
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - opsboard.example.com
+      secretName: opsboard-tls
+  rules:
+    - host: opsboard.example.com
+      http:
+        paths:
+          - path: /api(/|$)(.*)
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: opsboard-backend-svc
+                port:
+                  number: 8000
+          - path: /()(.*)
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: opsboard-frontend-svc
+                port:
+                  number: 8080

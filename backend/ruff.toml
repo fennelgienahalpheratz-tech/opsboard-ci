@@ -1,0 +1,6 @@
+# Lint settings for the opsboard backend.
+line-length = 120
+target-version = "py312"
+
+[lint]
+select = ["E", "F"]

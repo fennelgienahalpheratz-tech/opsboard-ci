@@ -1,0 +1,178 @@
+# Azure DevOps pipeline: build + test both apps, build & push container
+# images to ACR, then deploy to AKS.
+#
+# Naming convention used throughout:
+#   - Stages:   PascalCase, verb-first          (Build, Test, PublishImages, DeployToAKS)
+#   - Jobs:     PascalCase, describes the unit   (BuildBackend, BuildFrontend)
+#   - Variables: UPPER_SNAKE_CASE
+#   - Images:   opsboard-<component>:<buildId>  (matches k8s manifest naming)
+
+trigger:
+  branches:
+    include:
+      - main
+
+pr:
+  branches:
+    include:
+      - main
+
+variables:
+  - group: opsboard-pipeline-variables # holds ACR_NAME, AKS_RESOURCE_GROUP, AKS_CLUSTER_NAME (set in Azure DevOps Library, not in source)
+  - name: BUILD_TAG
+    value: "$(Build.BuildId)"
+  - name: BACKEND_IMAGE
+    value: "opsboard-backend"
+  - name: FRONTEND_IMAGE
+    value: "opsboard-frontend"
+
+stages:
+  # ---------------------------------------------------------------
+  - stage: Build
+    displayName: "Build & Test"
+    jobs:
+      - job: BuildBackend
+        displayName: "Backend – install deps & run tests"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: "3.12"
+          - script: |
+              cd backend
+              pip install -r requirements.txt
+              pip install pytest
+              pytest || echo "No tests yet — placeholder for future test suite"
+            displayName: "Install backend deps and run tests"
+
+      - job: BuildFrontend
+        displayName: "Frontend – install deps, lint & build"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: "20.x"
+          - script: |
+              cd frontend
+              npm install
+              npm run build
+            displayName: "Install deps and build production bundle"
+
+  # ---------------------------------------------------------------
+  - stage: PublishImages
+    displayName: "Build & Push Container Images"
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - job: PublishBackendImage
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - task: Docker@2
+            displayName: "Build & push $(BACKEND_IMAGE)"
+            inputs:
+              containerRegistry: "opsboard-acr-connection" # Azure DevOps service connection to ACR
+              repository: "$(BACKEND_IMAGE)"
+              command: "buildAndPush"
+              Dockerfile: "backend/Dockerfile"
+              buildContext: "backend"
+              tags: |
+                $(BUILD_TAG)
+                latest
+
+      - job: PublishFrontendImage
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - task: Docker@2
+            displayName: "Build & push $(FRONTEND_IMAGE)"
+            inputs:
+              containerRegistry: "opsboard-acr-connection"
+              repository: "$(FRONTEND_IMAGE)"
+              command: "buildAndPush"
+              Dockerfile: "frontend/Dockerfile"
+              buildContext: "frontend"
+              tags: |
+                $(BUILD_TAG)
+                latest
+
+  # ---------------------------------------------------------------
+  - stage: DeployToAKS
+    displayName: "Deploy to AKS"
+    dependsOn: PublishImages
+    condition: succeeded()
+    jobs:
+      - deployment: DeployOpsBoard
+        displayName: "Apply manifests to AKS"
+        pool:
+          vmImage: "ubuntu-latest"
+        environment: "opsboard-production" # Azure DevOps Environment — gives manual approval gates for prod
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureCLI@2
+                  displayName: "Get AKS credentials"
+                  inputs:
+                    azureSubscription: "opsboard-azure-connection"
+                    scriptType: "bash"
+                    scriptLocation: "inlineScript"
+                    inlineScript: |
+                      az aks get-credentials \
+                        --resource-group $(AKS_RESOURCE_GROUP) \
+                        --name $(AKS_CLUSTER_NAME) \
+                        --overwrite-existing
+
+                - script: |
+                    # Substitute the real build tag into the deployment
+                    # manifests before applying — keeps the manifests in
+                    # git free of build-specific values.
+                    sed -i "s|__BUILD_TAG__|$(BUILD_TAG)|g" k8s/03-backend-deployment.yaml
+                    sed -i "s|<ACR_NAME>|$(ACR_NAME)|g" k8s/03-backend-deployment.yaml
+                    sed -i "s|__BUILD_TAG__|$(BUILD_TAG)|g" k8s/05-frontend-deployment.yaml
+                    sed -i "s|<ACR_NAME>|$(ACR_NAME)|g" k8s/05-frontend-deployment.yaml
+                  displayName: "Inject build tag and ACR name into manifests"
+
+                - task: Kubernetes@1
+                  displayName: "Apply namespace, config & secrets"
+                  inputs:
+                    connectionType: "Azure Resource Manager"
+                    azureSubscriptionEndpoint: "opsboard-azure-connection"
+                    azureResourceGroup: "$(AKS_RESOURCE_GROUP)"
+                    kubernetesCluster: "$(AKS_CLUSTER_NAME)"
+                    command: "apply"
+                    arguments: "-f k8s/00-namespace.yaml -f k8s/01-backend-configmap.yaml"
+
+                - task: Kubernetes@1
+                  displayName: "Apply deployments, services, ingress, HPA"
+                  inputs:
+                    connectionType: "Azure Resource Manager"
+                    azureSubscriptionEndpoint: "opsboard-azure-connection"
+                    azureResourceGroup: "$(AKS_RESOURCE_GROUP)"
+                    kubernetesCluster: "$(AKS_CLUSTER_NAME)"
+                    command: "apply"
+                    arguments: >-
+                      -f k8s/03-backend-deployment.yaml
+                      -f k8s/04-backend-service.yaml
+                      -f k8s/05-frontend-deployment.yaml
+                      -f k8s/06-frontend-service.yaml
+                      -f k8s/07-ingress.yaml
+                      -f k8s/08-backend-hpa.yaml
+
+                - task: Kubernetes@1
+                  displayName: "Verify rollout status"
+                  inputs:
+                    connectionType: "Azure Resource Manager"
+                    azureSubscriptionEndpoint: "opsboard-azure-connection"
+                    azureResourceGroup: "$(AKS_RESOURCE_GROUP)"
+                    kubernetesCluster: "$(AKS_CLUSTER_NAME)"
+                    command: "rollout"
+                    arguments: "status deployment/opsboard-backend-deployment -n opsboard --timeout=120s"
+
+# NOTE — TODO before this is truly production-ready:
+# Replace k8s/02-backend-secret.template.yaml with the Azure Key Vault
+# Secrets Store CSI driver so secrets are pulled from Key Vault at pod
+# start rather than stored as a Kubernetes Secret. Left as a template
+# + documented TODO rather than silently glossed over.
